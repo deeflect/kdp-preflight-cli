@@ -45,7 +45,13 @@ def parse_pair(val: str) -> tuple[float, float]:
     parts = cleaned.split("x")
     if len(parts) != 2:
         raise ValueError(f"Expected WxH (e.g. 6x9), got: {val}")
-    return float(parts[0]), float(parts[1])
+    try:
+        w, h = float(parts[0]), float(parts[1])
+    except ValueError:
+        raise ValueError(f"Expected WxH (e.g. 6x9), got: {val}") from None
+    if not (w > 0 and h > 0) or w == float("inf") or h == float("inf"):
+        raise ValueError(f"Both sides must be positive numbers, got: {val}")
+    return w, h
 
 
 def kdp_inside_min(pages: int) -> float:
@@ -169,13 +175,16 @@ def run_preflight(
         )
 
     if image_px and image_in:
-        dpi = round(min(image_px[0] / image_in[0], image_px[1] / image_in[1]))
+        # Compare the exact value: rounding first let 299.5 dpi pass as 300.
+        exact_dpi = min(image_px[0] / image_in[0], image_px[1] / image_in[1])
+        dpi_ok = exact_dpi >= MIN_DPI
+        dpi = int(exact_dpi)
         checks.append(
             {
                 "id": "image-dpi",
-                "ok": dpi >= MIN_DPI,
+                "ok": dpi_ok,
                 "message": f"Image prints at {dpi} dpi (minimum {MIN_DPI} dpi)."
-                if dpi >= MIN_DPI
+                if dpi_ok
                 else f"Image prints at {dpi} dpi; KDP requires at least {MIN_DPI} dpi.",
             }
         )
@@ -277,7 +286,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "pdf":
-        info = inspect_pdf(args.file)
+        try:
+            info = inspect_pdf(args.file)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         raw_w, raw_h = info["size_in"]
         tw = round(raw_w - (BLEED if args.bleed else 0.0), 3)
         th = round(raw_h - (2 * BLEED if args.bleed else 0.0), 3)
@@ -308,7 +320,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[{'PASS' if c['ok'] else 'FAIL'}] {c['id']}: {c['message']}")
         return 0 if all(c["ok"] for c in checks) else 1
 
-    tw, th = parse_pair(args.trim)
+    if args.pages < 1:
+        parser.error(f"--pages must be at least 1, got: {args.pages}")
+    try:
+        tw, th = parse_pair(args.trim)
+        img_px = parse_pair(args.image_px) if getattr(args, "image_px", None) else None
+        img_in = parse_pair(args.image_in) if getattr(args, "image_in", None) else None
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.cmd == "cover":
         res = compute_cover(tw, th, args.pages, args.paper, args.binding)
@@ -324,8 +343,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Min inside mgn: {res['min_inside_margin_in']} in")
         return 0
 
-    img_px = parse_pair(args.image_px) if args.image_px else None
-    img_in = parse_pair(args.image_in) if args.image_in else None
     checks = run_preflight(tw, th, args.pages, args.paper, args.binding, args.inside, args.outside, args.bleed, img_px, img_in)
     if args.json:
         print(json.dumps(checks, indent=2))
