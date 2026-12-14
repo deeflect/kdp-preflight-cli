@@ -14,6 +14,7 @@ Usage:
 
 from __future__ import annotations
 
+import math
 import argparse
 import json
 import re
@@ -45,7 +46,10 @@ def parse_pair(val: str) -> tuple[float, float]:
     parts = cleaned.split("x")
     if len(parts) != 2:
         raise ValueError(f"Expected WxH (e.g. 6x9), got: {val}")
-    return float(parts[0]), float(parts[1])
+    w, h = float(parts[0]), float(parts[1])
+    if not (0 < w < math.inf and 0 < h < math.inf):
+        raise ValueError(f"Dimensions must be positive, got: {val}")
+    return w, h
 
 
 def kdp_inside_min(pages: int) -> float:
@@ -60,10 +64,19 @@ def kdp_inside_min(pages: int) -> float:
     return 0.875
 
 
-def kdp_page_range(paper: str, binding: str) -> tuple[int, int]:
+# Amazon.com KDP GVBQ3CMEQW3W2VL6, black ink (white, cream).
+TRIM_MAX = {
+    (8.25, 6): (800, 750), (8.25, 8.25): (800, 750),
+    (8.5, 8.5): (590, 550), (8.5, 11): (590, 550), (8.27, 11.69): (780, 730),
+}
+STANDARD_TRIMS = {(5, 8), (5.06, 7.81), (5.25, 8), (5.5, 8.5), (6, 9),
+                  (6.14, 9.21), (6.69, 9.61), (7, 10), (7.44, 9.69), (7.5, 9.25), (8, 10), *TRIM_MAX}
+
+
+def kdp_page_range(paper: str, binding: str, trim: tuple[float, float] = (6, 9)) -> tuple[int, int]:
     if binding == "hardcover":
         return CASE["min_pages"], CASE["max_pages"]
-    return 24, 776 if paper == "cream" else 828
+    return 24, TRIM_MAX.get(trim, (828, 776))[int(paper == "cream")]
 
 
 def compute_cover(trim_w: float, trim_h: float, pages: int, paper: str = "white", binding: str = "paperback") -> dict[str, Any]:
@@ -93,7 +106,7 @@ def compute_cover(trim_w: float, trim_h: float, pages: int, paper: str = "white"
         "wrap_height_in": round(wrap_h, 3),
         "spine_text_allowed": spine_text_allowed,
         "min_inside_margin_in": kdp_inside_min(even_pages),
-        "page_range": list(kdp_page_range(paper, binding)),
+        "page_range": list(kdp_page_range(paper, binding, (trim_w, trim_h))),
     }
 
 
@@ -110,7 +123,7 @@ def run_preflight(
     image_in: tuple[float, float] | None = None,
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-    min_p, max_p = kdp_page_range(paper, binding)
+    min_p, max_p = kdp_page_range(paper, binding, (trim_w, trim_h))
     checks.append(
         {
             "id": "page-count",
@@ -143,6 +156,10 @@ def run_preflight(
                 else f"{trim_w}x{trim_h} in is outside KDP paperback bounds (4-8.5 x 6-11.69 in).",
             }
         )
+
+        if trim_ok and (trim_w, trim_h) not in STANDARD_TRIMS:
+            checks.append({"id": "custom-trim", "ok": False,
+                           "message": "Custom trim. Confirm the page limit with KDP before printing."})
 
     req_in = kdp_inside_min(pages)
     if inside is not None:
@@ -239,7 +256,8 @@ def inspect_pdf(path: Path) -> dict[str, Any]:
         "pages": pages,
         "box_source": "TrimBox" if trim_boxes else "MediaBox",
         "size_in": [primary_w, primary_h],
-        "mixed_page_sizes": len(unique_sizes) > 1,
+        "mixed_page_sizes": len(unique_sizes) > 1 or len(set(media_boxes)) > 1,
+        "media_sizes_in": sorted(set(media_boxes)),
         "unique_sizes_in": [[w, h] for w, h in unique_sizes],
     }
 
@@ -252,42 +270,47 @@ def main(argv: list[str] | None = None) -> int:
     p_pdf.add_argument("file", type=Path, help="Path to interior PDF manuscript.")
     p_pdf.add_argument("--paper", choices=["white", "cream"], default="white")
     p_pdf.add_argument("--binding", choices=["paperback", "hardcover"], default="paperback")
-    p_pdf.add_argument("--bleed", action="store_true", help="PDF includes KDP bleed (+0.125 in width, +0.25 in height); subtracts bleed to infer trim size.")
+    p_pdf.add_argument("--bleed", action="store_true", help="PDF includes KDP bleed (+0.125 in width, +0.25 in height); subtracts bleed from the MediaBox when no TrimBox is present.")
     p_pdf.add_argument("--json", action="store_true")
 
     p_cov = sub.add_parser("cover", help="Calculate KDP spine width, wrap dimensions, and minimum inside margin.")
-    p_cov.add_argument("--trim", required=True, help="Trim size in inches, e.g. 5.5x8.5 or 6x9.")
+    p_cov.add_argument("--trim", type=parse_pair, required=True, help="Trim size in inches, e.g. 5.5x8.5 or 6x9.")
     p_cov.add_argument("--pages", type=int, required=True, help="Interior page count.")
     p_cov.add_argument("--paper", choices=["white", "cream"], default="white")
     p_cov.add_argument("--binding", choices=["paperback", "hardcover"], default="paperback")
     p_cov.add_argument("--json", action="store_true")
 
     p_chk = sub.add_parser("check", help="Validate KDP page count, trim, margins, and image DPI.")
-    p_chk.add_argument("--trim", required=True, help="Trim size in inches, e.g. 6x9.")
+    p_chk.add_argument("--trim", type=parse_pair, required=True, help="Trim size in inches, e.g. 6x9.")
     p_chk.add_argument("--pages", type=int, required=True, help="Interior page count.")
     p_chk.add_argument("--paper", choices=["white", "cream"], default="white")
     p_chk.add_argument("--binding", choices=["paperback", "hardcover"], default="paperback")
     p_chk.add_argument("--inside", type=float, help="Inside (gutter) margin in inches.")
     p_chk.add_argument("--outside", type=float, help="Outside margin in inches.")
     p_chk.add_argument("--bleed", action="store_true", help="Interior uses bleed (raises outside margin min to 0.375 in).")
-    p_chk.add_argument("--image-px", help="Image pixel dimensions WxH, e.g. 1800x2700.")
-    p_chk.add_argument("--image-in", help="Printed image size in inches WxH, e.g. 6x9.")
+    p_chk.add_argument("--image-px", type=parse_pair, help="Image pixel dimensions WxH, e.g. 1800x2700.")
+    p_chk.add_argument("--image-in", type=parse_pair, help="Printed image size in inches WxH, e.g. 6x9.")
     p_chk.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
 
     if args.cmd == "pdf":
-        info = inspect_pdf(args.file)
+        try:
+            info = inspect_pdf(args.file)
+        except (OSError, ValueError) as e:
+            parser.error(str(e))
         raw_w, raw_h = info["size_in"]
-        tw = round(raw_w - (BLEED if args.bleed else 0.0), 3)
-        th = round(raw_h - (2 * BLEED if args.bleed else 0.0), 3)
+        # A TrimBox is already the trim size; only a bleed MediaBox needs bleed removed.
+        strip = args.bleed and info["box_source"] == "MediaBox"
+        tw = round(raw_w - (BLEED if strip else 0.0), 3)
+        th = round(raw_h - (2 * BLEED if strip else 0.0), 3)
         cover = compute_cover(tw, th, info["pages"], args.paper, args.binding)
         checks = run_preflight(tw, th, info["pages"], args.paper, args.binding, bleed=args.bleed)
         if info["mixed_page_sizes"]:
             checks.append({
                 "id": "uniform-page-size",
                 "ok": False,
-                "message": f"Mixed page sizes found in PDF: {info['unique_sizes_in']} in (KDP requires uniform trim).",
+                "message": f"Mixed page sizes found in PDF: trim or media boxes {info['unique_sizes_in']} / {info['media_sizes_in']} in (KDP requires uniform trim).",
             })
         else:
             checks.append({
@@ -300,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"PDF:            {info['file']}")
             print(f"Detected:       {info['pages']} pages · {raw_w} x {raw_h} in ({info['box_source']})")
-            print(f"Trim inferred:  {tw} x {th} in ({'bleed subtracted' if args.bleed else 'no bleed'})")
+            print(f"Trim inferred:  {tw} x {th} in ({'bleed subtracted' if strip else 'no bleed'})")
             print(f"Spine width:    {cover['spine_in']:.3f} in ({args.binding}, {args.paper})")
             print(f"Full cover:     {cover['wrap_width_in']:.3f} x {cover['wrap_height_in']:.3f} in")
             print(f"Min inside mgn: {cover['min_inside_margin_in']} in")
@@ -308,10 +331,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[{'PASS' if c['ok'] else 'FAIL'}] {c['id']}: {c['message']}")
         return 0 if all(c["ok"] for c in checks) else 1
 
-    tw, th = parse_pair(args.trim)
+    tw, th = args.trim
 
     if args.cmd == "cover":
         res = compute_cover(tw, th, args.pages, args.paper, args.binding)
+        checks = run_preflight(tw, th, args.pages, args.paper, args.binding)
+        res["checks"] = checks
         if args.json:
             print(json.dumps(res, indent=2))
         else:
@@ -322,11 +347,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Full cover:     {res['wrap_width_in']:.3f} x {res['wrap_height_in']:.3f} in")
             print(f"Spine text:     {'allowed' if res['spine_text_allowed'] else 'not allowed (<79 pages)'}")
             print(f"Min inside mgn: {res['min_inside_margin_in']} in")
-        return 0
+            for check in checks:
+                if not check["ok"]:
+                    print(f"[FAIL] {check['message']}")
+        return 0 if all(c["ok"] for c in checks) else 1
 
-    img_px = parse_pair(args.image_px) if args.image_px else None
-    img_in = parse_pair(args.image_in) if args.image_in else None
-    checks = run_preflight(tw, th, args.pages, args.paper, args.binding, args.inside, args.outside, args.bleed, img_px, img_in)
+    checks = run_preflight(tw, th, args.pages, args.paper, args.binding, args.inside, args.outside, args.bleed, args.image_px, args.image_in)
     if args.json:
         print(json.dumps(checks, indent=2))
     else:

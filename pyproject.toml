@@ -25,6 +25,7 @@ Repository = "https://github.com/deeflect/kdp-preflight-cli"
 Issues = "https://github.com/deeflect/kdp-preflight-cli/issues"
 
 [project.scripts]
+kdp-preflight-cli = "kdp_preflight:main"
 kdp-preflight = "kdp_preflight:main"
 
 [tool.hatch.build.targets.wheel]
