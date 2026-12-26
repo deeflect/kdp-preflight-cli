@@ -1,10 +1,12 @@
 import io
 import json
 import tempfile
+import tracemalloc
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import kdp_preflight as kdp
 
@@ -89,6 +91,90 @@ class TestKdpPreflight(unittest.TestCase):
             self.assertEqual(info["pages"], 200)
             self.assertTrue(info["mixed_page_sizes"])
             self.assertEqual(kdp.main(["pdf", str(pdf), "--paper", "cream"]), 1)
+
+    def test_objstm_nested_dictionary_header_extracted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "nested_objstm.pdf"
+            inner = zlib.compress(
+                b"<< /Type /Pages /Count 180 >> "
+                b"<< /Type /Page /MediaBox [0 0 432 648] >>"
+            )
+            pdf.write_bytes(
+                b"%PDF-1.5\n1 0 obj << /Meta << /Tag <AABB> >> /Type /ObjStm "
+                b"/Filter /FlateDecode /DecodeParms << /Columns 5 /Predictor 1 >> /Length "
+                + str(len(inner)).encode()
+                + b" >>\nstream\n"
+                + inner
+                + b"\nendstream\nendobj\n%%EOF\n"
+            )
+            info = kdp.inspect_pdf(pdf)
+            self.assertEqual(info["pages"], 180)
+            self.assertEqual(info["size_in"], [6.0, 9.0])
+            self.assertFalse(info["mixed_page_sizes"])
+
+    def test_objstm_decompression_bomb_rejected(self) -> None:
+        bomb = zlib.compress(b"\x00" * (kdp.MAX_OBJSTM_STREAM_BYTES + 1024 * 1024))
+        raw = (
+            b"%PDF-1.5\n1 0 obj << /Type /ObjStm /Filter /FlateDecode /Length "
+            + str(len(bomb)).encode()
+            + b" >>\nstream\n"
+            + bomb
+            + b"\nendstream\nendobj\n%%EOF\n"
+        )
+        # Small cap must reject without expanding the multi-MiB bomb payload.
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(ValueError, "decompression limit"):
+                kdp._extract_pdf_text_blobs(raw, max_stream_bytes=4096, max_total_bytes=16384)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "bomb.pdf"
+            pdf.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "decompression limit"):
+                kdp.inspect_pdf(pdf)
+            err = io.StringIO()
+            with self.assertRaises(SystemExit) as cm, redirect_stderr(err):
+                kdp.main(["pdf", str(pdf)])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("decompression limit", err.getvalue())
+
+    def test_objstm_cumulative_decompression_limit_rejected(self) -> None:
+        chunk = zlib.compress(b"A" * 4096)
+        obj = (
+            b"1 0 obj << /Type /ObjStm /Filter /FlateDecode /Length "
+            + str(len(chunk)).encode()
+            + b" >>\nstream\n"
+            + chunk
+            + b"\nendstream\nendobj\n"
+        )
+        raw = b"%PDF-1.5\n" + obj * 3 + b"%%EOF\n"
+        with self.assertRaisesRegex(ValueError, "cumulative decompression limit"):
+            kdp._extract_pdf_text_blobs(raw, max_stream_bytes=8192, max_total_bytes=10000)
+
+    def test_inspect_pdf_rejects_oversized_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "book.pdf"
+            data = (
+                b"%PDF-1.4\n"
+                b"1 0 obj << /Type /Pages /Count 120 >> endobj\n"
+                b"2 0 obj << /Type /Page /MediaBox [0 0 432 648] >> endobj\n"
+                b"%%EOF\n"
+            )
+            pdf.write_bytes(data)
+            info = kdp.inspect_pdf(pdf, max_pdf_bytes=len(data))
+            self.assertEqual(info["pages"], 120)
+            with self.assertRaisesRegex(ValueError, "byte limit"):
+                kdp.inspect_pdf(pdf, max_pdf_bytes=len(data) - 1)
+            err = io.StringIO()
+            with mock.patch.object(kdp, "MAX_PDF_BYTES", len(data) - 1):
+                with self.assertRaises(SystemExit) as cm, redirect_stderr(err):
+                    kdp.main(["pdf", str(pdf)])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("byte limit", err.getvalue())
 
     def test_bleed_flag_does_not_shrink_trimbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

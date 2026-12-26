@@ -200,29 +200,126 @@ def run_preflight(
     return checks
 
 
+MAX_PDF_BYTES = 700 * 1024 * 1024
+MAX_OBJSTM_STREAM_BYTES = 16 * 1024 * 1024
+MAX_OBJSTM_TOTAL_BYTES = 64 * 1024 * 1024
+_MAX_OBJSTM_DICT_SCAN = 65536
+
 _PDF_BOX_RE = re.compile(rb"/(TrimBox|MediaBox)\s*\[\s*([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s*\]")
 _PDF_PAGES_COUNT_RE = re.compile(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)|/Count\s+(\d+)[^>]*?/Type\s*/Pages\b", re.S)
 _PDF_PAGE_LEAF_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
-_PDF_OBJSTM_RE = re.compile(rb"<<([^>]*/Type\s*/ObjStm[^>]*)>>\s*stream\r?\n(.*?)\r?\nendstream", re.S)
+_PDF_OBJSTM_TYPE_RE = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z0-9_])")
+_PDF_DICT_TOKEN_RE = re.compile(rb"<<|>>")
+_PDF_STREAM_HEAD_RE = re.compile(rb"\s*stream(?:\r\n|\n)")
 
 
-def _extract_pdf_text_blobs(raw: bytes) -> list[bytes]:
+def _iter_pdf_objstms(raw: bytes) -> list[tuple[bytes, bytes]]:
+    streams: list[tuple[bytes, bytes]] = []
+    last_end = 0
+    for m in _PDF_OBJSTM_TYPE_RE.finditer(raw):
+        start, end = m.span()
+        if start < last_end:
+            continue
+        window_start = max(last_end, start - _MAX_OBJSTM_DICT_SCAN)
+        depth = 0
+        dict_start = -1
+        for tok in reversed(list(_PDF_DICT_TOKEN_RE.finditer(raw, window_start, start))):
+            if tok.group(0) == b">>":
+                depth += 1
+            elif depth == 0:
+                dict_start = tok.start()
+                break
+            else:
+                depth -= 1
+        if dict_start < 0:
+            continue
+
+        depth = 1
+        dict_end = -1
+        scan_end = min(len(raw), dict_start + _MAX_OBJSTM_DICT_SCAN)
+        for tok in _PDF_DICT_TOKEN_RE.finditer(raw, dict_start + 2, scan_end):
+            if tok.group(0) == b"<<":
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    dict_end = tok.end()
+                    break
+        if dict_end < end:
+            continue
+
+        head = _PDF_STREAM_HEAD_RE.match(raw, dict_end)
+        if not head:
+            continue
+        stream_start = head.end()
+        stream_end = raw.find(b"endstream", stream_start)
+        if stream_end < 0:
+            continue
+        last_end = stream_end + len(b"endstream")
+        streams.append((raw[dict_start + 2 : dict_end - 2], raw[stream_start:stream_end]))
+    return streams
+
+
+def _extract_pdf_text_blobs(
+    raw: bytes,
+    max_stream_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+) -> list[bytes]:
+    stream_cap = MAX_OBJSTM_STREAM_BYTES if max_stream_bytes is None else max_stream_bytes
+    total_cap = MAX_OBJSTM_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
+    if stream_cap <= 0 or total_cap <= 0:
+        raise ValueError("ObjStm decompression limits must be positive.")
+
     blobs = [raw]
-    for m in _PDF_OBJSTM_RE.finditer(raw):
-        dict_bytes, stream_bytes = m.group(1), m.group(2)
+    total_decompressed = 0
+    for dict_bytes, stream_bytes in _iter_pdf_objstms(raw):
         if b"/FlateDecode" in dict_bytes:
+            remaining = total_cap - total_decompressed
+            limit = min(stream_cap, remaining)
+            decompressor = zlib.decompressobj()
             try:
-                blobs.append(zlib.decompress(stream_bytes))
+                out = decompressor.decompress(stream_bytes, limit + 1)
             except zlib.error:
                 continue
+            if len(out) > limit or decompressor.unconsumed_tail:
+                if limit == stream_cap:
+                    raise ValueError(
+                        f"PDF /ObjStm stream exceeds {stream_cap} byte decompression limit."
+                    )
+                raise ValueError(
+                    f"PDF /ObjStm streams exceed {total_cap} byte cumulative decompression limit."
+                )
+            if not decompressor.eof:
+                continue
+            total_decompressed += len(out)
+            blobs.append(out)
         else:
             blobs.append(stream_bytes)
     return blobs
 
 
-def inspect_pdf(path: Path) -> dict[str, Any]:
+def inspect_pdf(path: Path, max_pdf_bytes: int | None = None) -> dict[str, Any]:
     """Read page count and page trim dimensions (inches) from a PDF with zero third-party deps."""
-    raw = path.read_bytes()
+    pdf_cap = MAX_PDF_BYTES if max_pdf_bytes is None else max_pdf_bytes
+    if pdf_cap <= 0:
+        raise ValueError(f"max_pdf_bytes must be positive, got {pdf_cap}")
+    size = path.stat().st_size
+    if size > pdf_cap:
+        raise ValueError(f"PDF file exceeds {pdf_cap} byte limit ({size} bytes): {path}")
+
+    chunks: list[bytes] = []
+    read_total = 0
+    with path.open("rb") as f:
+        while True:
+            want = min(64 * 1024, pdf_cap + 1 - read_total)
+            chunk = f.read(want)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > pdf_cap:
+                raise ValueError(f"PDF file exceeds {pdf_cap} byte limit: {path}")
+            chunks.append(chunk)
+    raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
     if not raw.startswith(b"%PDF-"):
         raise ValueError(f"Not a valid PDF file: {path}")
 
