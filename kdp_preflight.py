@@ -203,60 +203,59 @@ def run_preflight(
 MAX_PDF_BYTES = 700 * 1024 * 1024
 MAX_OBJSTM_STREAM_BYTES = 16 * 1024 * 1024
 MAX_OBJSTM_TOTAL_BYTES = 64 * 1024 * 1024
-_MAX_OBJSTM_DICT_SCAN = 65536
 
 _PDF_BOX_RE = re.compile(rb"/(TrimBox|MediaBox)\s*\[\s*([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s*\]")
 _PDF_PAGES_COUNT_RE = re.compile(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)|/Count\s+(\d+)[^>]*?/Type\s*/Pages\b", re.S)
 _PDF_PAGE_LEAF_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
-_PDF_OBJSTM_TYPE_RE = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z0-9_])")
-_PDF_DICT_TOKEN_RE = re.compile(rb"<<|>>")
+_PDF_OBJSTM_TYPE_RE = re.compile(rb"/Type\s*/ObjStm(?=[\s/<>\[\](){}%]|$)")
+_PDF_SCAN_TOKEN_RE = re.compile(rb"<<|>>|%[^\r\n]*|<[0-9A-Fa-f\s]*>|\(")
+_PDF_LITSTR_RE = re.compile(rb"\\.|[()]", re.S)
 _PDF_STREAM_HEAD_RE = re.compile(rb"\s*stream(?:\r\n|\n)")
+
+
+def _skip_pdf_literal_string(raw: bytes, pos: int) -> int:
+    depth = 1
+    for m in _PDF_LITSTR_RE.finditer(raw, pos):
+        tok = m.group(0)
+        if tok == b"(":
+            depth += 1
+        elif tok == b")":
+            depth -= 1
+            if depth == 0:
+                return m.end()
+    return len(raw)
 
 
 def _iter_pdf_objstms(raw: bytes) -> list[tuple[bytes, bytes]]:
     streams: list[tuple[bytes, bytes]] = []
-    last_end = 0
-    for m in _PDF_OBJSTM_TYPE_RE.finditer(raw):
-        start, end = m.span()
-        if start < last_end:
-            continue
-        window_start = max(last_end, start - _MAX_OBJSTM_DICT_SCAN)
-        depth = 0
-        dict_start = -1
-        for tok in reversed(list(_PDF_DICT_TOKEN_RE.finditer(raw, window_start, start))):
-            if tok.group(0) == b">>":
-                depth += 1
-            elif depth == 0:
-                dict_start = tok.start()
+    dict_stack: list[int] = []
+    pos = 0
+    end = len(raw)
+    while pos < end:
+        m = _PDF_SCAN_TOKEN_RE.search(raw, pos)
+        if not m:
+            break
+        tok = m.group(0)
+        pos = m.end()
+        if tok == b"<<":
+            dict_stack.append(m.start())
+        elif tok == b"(":
+            pos = _skip_pdf_literal_string(raw, pos)
+        elif tok == b">>":
+            if not dict_stack:
+                continue
+            dict_start = dict_stack.pop()
+            head = _PDF_STREAM_HEAD_RE.match(raw, pos)
+            if not head:
+                continue
+            stream_start = head.end()
+            stream_end = raw.find(b"endstream", stream_start)
+            if stream_end < 0:
                 break
-            else:
-                depth -= 1
-        if dict_start < 0:
-            continue
-
-        depth = 1
-        dict_end = -1
-        scan_end = min(len(raw), dict_start + _MAX_OBJSTM_DICT_SCAN)
-        for tok in _PDF_DICT_TOKEN_RE.finditer(raw, dict_start + 2, scan_end):
-            if tok.group(0) == b"<<":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    dict_end = tok.end()
-                    break
-        if dict_end < end:
-            continue
-
-        head = _PDF_STREAM_HEAD_RE.match(raw, dict_end)
-        if not head:
-            continue
-        stream_start = head.end()
-        stream_end = raw.find(b"endstream", stream_start)
-        if stream_end < 0:
-            continue
-        last_end = stream_end + len(b"endstream")
-        streams.append((raw[dict_start + 2 : dict_end - 2], raw[stream_start:stream_end]))
+            if _PDF_OBJSTM_TYPE_RE.search(raw, dict_start + 2, m.start()):
+                streams.append((raw[dict_start + 2 : m.start()], raw[stream_start:stream_end]))
+            dict_stack.clear()
+            pos = stream_end + len(b"endstream")
     return streams
 
 

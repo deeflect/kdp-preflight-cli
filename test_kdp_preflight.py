@@ -1,6 +1,7 @@
 import io
 import json
 import tempfile
+import time
 import tracemalloc
 import unittest
 import zlib
@@ -111,6 +112,74 @@ class TestKdpPreflight(unittest.TestCase):
             self.assertEqual(info["pages"], 180)
             self.assertEqual(info["size_in"], [6.0, 9.0])
             self.assertFalse(info["mixed_page_sizes"])
+
+    def test_objstm_lexical_constructs_in_dict_header(self) -> None:
+        inner = zlib.compress(
+            b"<< /Type /Pages /Count 144 >> "
+            b"<< /Type /Page /MediaBox [0 0 432 648] >>"
+        )
+        cases = {
+            "hex_touching_dict_close": (
+                b"%PDF-1.5\n1 0 obj << /Type /ObjStm /Filter /FlateDecode /ID <AABB>>>\nstream\n"
+                + inner
+                + b"\nendstream\nendobj\n%%EOF\n"
+            ),
+            "literal_string_with_dict_close": (
+                b"%PDF-1.5\n1 0 obj << /Note (a >> b) /Type /ObjStm /Filter /FlateDecode >>\nstream\n"
+                + inner
+                + b"\nendstream\nendobj\n%%EOF\n"
+            ),
+            "literal_string_nested_and_escaped": (
+                rb"%PDF-1.5" + b"\n"
+                + rb"1 0 obj << /Note (a (nested \) >>) \\) /Type /ObjStm /Filter /FlateDecode >>" + b"\nstream\n"
+                + inner
+                + b"\nendstream\nendobj\n%%EOF\n"
+            ),
+            "comment_with_dict_close": (
+                b"%PDF-1.5\n1 0 obj << % >>\n /Type /ObjStm /Filter /FlateDecode >>\nstream\n"
+                + inner
+                + b"\nendstream\nendobj\n%%EOF\n"
+            ),
+            "preceding_binary_stream_with_unbalanced_tokens": (
+                b"%PDF-1.5\n1 0 obj << /Length 12 >>\nstream\n<<(binary<<(\nendstream\nendobj\n"
+                b"2 0 obj << /Type /ObjStm /Filter /FlateDecode >>\nstream\n"
+                + inner
+                + b"\nendstream\nendobj\n%%EOF\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, payload in cases.items():
+                with self.subTest(case=name):
+                    pdf = Path(tmp) / f"{name}.pdf"
+                    pdf.write_bytes(payload)
+                    info = kdp.inspect_pdf(pdf)
+                    self.assertEqual(info["pages"], 144)
+                    self.assertEqual(info["size_in"], [6.0, 9.0])
+
+    def test_objstm_scanner_linear_time_on_adversarial_inputs(self) -> None:
+        inputs = {
+            "repeated_open_objstm": b"%PDF-1.5\n" + b"<< /Type /ObjStm " * 8000,
+            "deeply_nested_open_dicts": b"%PDF-1.5\n" + b"<<" * 32000 + b"/Type /ObjStm " * 500,
+        }
+        for name, raw in inputs.items():
+            with self.subTest(case=name):
+                t0 = time.perf_counter()
+                streams = kdp._iter_pdf_objstms(raw)
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(streams, [])
+                self.assertLess(elapsed, 0.5, f"{name} took {elapsed:.3f}s")
+
+    def test_inspect_pdf_rejects_non_positive_max_pdf_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "book.pdf"
+            pdf.write_bytes(
+                b"%PDF-1.4\n1 0 obj << /Type /Pages /Count 100 >> endobj\n"
+                b"2 0 obj << /Type /Page /MediaBox [0 0 432 648] >> endobj\n%%EOF\n"
+            )
+            for bad_cap in (0, -1, -1024):
+                with self.subTest(max_pdf_bytes=bad_cap):
+                    with self.assertRaisesRegex(ValueError, "must be positive"):
+                        kdp.inspect_pdf(pdf, max_pdf_bytes=bad_cap)
 
     def test_objstm_decompression_bomb_rejected(self) -> None:
         bomb = zlib.compress(b"\x00" * (kdp.MAX_OBJSTM_STREAM_BYTES + 1024 * 1024))
